@@ -1,15 +1,27 @@
-import { createEffect, createSignal } from "solid-js";
+import { createEffect, createSignal, onCleanup } from "solid-js";
 import { BrightnessSlider } from "./components/BrightnessSlider";
 import { ColorWheel } from "./components/ColorWheel";
+import { ConnectionStatus } from "./components/ConnectionStatus";
 import { Panel } from "./components/Panel";
 import { PowerButton } from "./components/PowerButton";
 import { Presets } from "./components/Presets";
 import { SavedColors } from "./components/SavedColors";
 import { WhiteBar } from "./components/WhiteBar";
-import { sendBrightness, sendColor, sendPower, sendTemperature } from "./lib/api";
+import {
+	fetchLight,
+	fetchSaved,
+	type LightState,
+	putSaved,
+	type SavedSlots,
+	sendBrightness,
+	sendColor,
+	sendPower,
+	sendTemperature,
+} from "./lib/api";
 import {
 	colorOf,
 	describe,
+	hexToHs,
 	hsToHex,
 	isWhite,
 	type LightColor,
@@ -17,28 +29,47 @@ import {
 	toHex,
 } from "./lib/color";
 
-const STORAGE_KEY = "light-panel:v1";
+/** This screen's last color and brightness, shown until the bulb reports in. */
+const STORAGE_KEY = "light-panel:v2";
+/** Older format that also held saved slots; read once to move them to the server. */
+const LEGACY_KEY = "light-panel:v1";
 
-type Saved = {
-	color: LightColor;
-	brightness: number;
-	colors: (LightColor | null)[];
-	presets: (Preset | null)[];
-};
+/** How often to ask the server whether the bulb is connected, in ms. */
+const POLL_MS = 5000;
 
-function load(): Saved {
-	const fallback: Saved = {
-		color: { h: 215, s: 0.6 },
-		brightness: 80,
-		colors: Array(12).fill(null),
-		presets: Array(6).fill(null),
-	};
+type Local = { color: LightColor; brightness: number };
+
+const EMPTY_SLOTS: SavedSlots = { colors: Array(12).fill(null), presets: Array(6).fill(null) };
+
+function readStorage(key: string): Record<string, unknown> {
 	try {
-		return { ...fallback, ...JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "{}") };
+		return JSON.parse(localStorage.getItem(key) ?? "{}");
 	} catch {
-		return fallback;
+		return {};
 	}
 }
+
+function load(): Local {
+	// Fall back to the old key's color/brightness, so upgrading doesn't reset them.
+	return {
+		color: { h: 215, s: 0.6 },
+		brightness: 80,
+		...(readStorage(LEGACY_KEY) as Partial<Local>),
+		...(readStorage(STORAGE_KEY) as Partial<Local>),
+	};
+}
+
+const isEmpty = (s: SavedSlots) => [...s.colors, ...s.presets].every((slot) => !slot);
+
+/** Slots this browser saved locally before they moved to the server, if any. */
+function legacySlots(): SavedSlots | null {
+	const old = readStorage(LEGACY_KEY) as Partial<SavedSlots>;
+	const colors = old.colors ?? EMPTY_SLOTS.colors;
+	const presets = old.presets ?? EMPTY_SLOTS.presets;
+	const slots = { colors, presets };
+	return isEmpty(slots) ? null : slots;
+}
+
 
 /** Briefly highlights the slot that was just saved to. */
 function createFlash() {
@@ -84,12 +115,14 @@ export default function App() {
 	const [isOn, setIsOn] = createSignal(false);
 	const [brightness, setBrightnessState] = createSignal(initial.brightness);
 	const [color, setColorState] = createSignal<LightColor>(initial.color);
-	const [colors, setColors] = createSignal(initial.colors);
-	const [presets, setPresets] = createSignal(initial.presets);
+	const [colors, setColors] = createSignal(EMPTY_SLOTS.colors);
+	const [presets, setPresets] = createSignal(EMPTY_SLOTS.presets);
 	const [editingColors, setEditingColors] = createSignal(false);
 	const [editingPresets, setEditingPresets] = createSignal(false);
 	const [colorFlash, flashColor] = createFlash();
 	const [presetFlash, flashPreset] = createFlash();
+	const [connected, setConnected] = createSignal(false);
+	const [problem, setProblem] = createSignal<string | null>("Connecting…");
 
 	/** The active white in mireds, or null when a wheel color is active. */
 	const white = () => {
@@ -103,12 +136,103 @@ export default function App() {
 	};
 
 	createEffect(
-		() => ({ color: color(), brightness: brightness(), colors: colors(), presets: presets() }),
+		() => ({ color: color(), brightness: brightness() }),
 		(state) => localStorage.setItem(STORAGE_KEY, JSON.stringify(state)),
 	);
 
+	// ---- Saved slots, kept on the server --------------------------------
+	// Nothing is saved until the first load has finished, so the empty slots
+	// shown at startup can never overwrite the server's copy.
+	let slotsLoaded = false;
+	/** JSON of the slots the server has, to skip saves and loads that change nothing. */
+	let serverSlots = "";
+	/** Saves in flight. While > 0, polls don't load (they'd show the old slots). */
+	let saving = 0;
+
+	function showSlots(s: SavedSlots) {
+		setColors(s.colors);
+		setPresets(s.presets);
+	}
+
+	/** Loads slots from the server: at startup, then on each poll to pick up other screens' changes. */
+	async function loadSlots() {
+		let s = await fetchSaved();
+		if (!s || saving > 0) return;
+
+		// First load only: move slots from this browser's old localStorage.
+		if (!slotsLoaded) {
+			const legacy = legacySlots();
+			if (legacy && isEmpty(s) && (await putSaved(legacy))) s = legacy;
+			if (!legacy || !isEmpty(s)) localStorage.removeItem(LEGACY_KEY);
+		}
+
+		const json = JSON.stringify(s);
+		if (json !== serverSlots) {
+			serverSlots = json;
+			showSlots(s);
+		}
+		slotsLoaded = true;
+	}
+
+	/** Sends the slots to the server, unless it already has exactly these. */
+	async function saveSlots(slots: SavedSlots) {
+		const json = JSON.stringify(slots);
+		if (!slotsLoaded || json === serverSlots) return;
+		serverSlots = json;
+		saving++;
+		const ok = await putSaved(slots);
+		saving--;
+		// On failure, forget what the server has, so the next poll reloads it.
+		if (!ok) serverSlots = "";
+	}
+
+	// Save whenever a slot changes.
+	createEffect(
+		() => ({ colors: colors(), presets: presets() }),
+		(slots) => {
+			saveSlots(slots);
+		},
+	);
+
+	/** Copies the bulb's real state into the UI, without sending anything back. */
+	function applyLightState(s: LightState) {
+		if (s.on !== null) setIsOn(s.on);
+		if (s.brightness !== null) setBrightnessState(s.brightness);
+		if (s.color && "mireds" in s.color) setColorState({ ct: s.color.mireds });
+		else if (s.color) setColorState(hexToHs(s.color.hex));
+	}
+
+	// Only true -> false -> true changes matter below, so track the last answer here
+	// rather than reading the `connected` signal (which updates a moment later).
+	let wasConnected = false;
+
+	/** Asks the server about the bulb and updates the status pill. */
+	async function refresh() {
+		loadSlots();
+		const s = await fetchLight();
+		if (!s) {
+			wasConnected = false;
+			setConnected(false);
+			setProblem("Bulb unreachable: the server isn't responding");
+			return;
+		}
+		// Take the bulb's state when it (re)connects: on startup, and after a
+		// dropout. Not on every poll, or it would fight you mid-drag.
+		if (s.connected && !wasConnected) applyLightState(s);
+		wasConnected = s.connected;
+		setConnected(s.connected);
+		setProblem(s.problem);
+	}
+
+	refresh();
+	const poll = setInterval(refresh, POLL_MS);
+	onCleanup(() => clearInterval(poll));
+
 	async function setPower(on: boolean) {
 		if (await sendPower(on)) setIsOn(on);
+		// A failed command often means the bulb just dropped: check right away
+		// instead of waiting for the next poll.
+		else refresh();
 	}
 
 	function setBrightness(level: number) {
@@ -132,7 +256,8 @@ export default function App() {
 	return (
 		<main class="flex h-full gap-[clamp(0.625rem,1.8vh,1.25rem)] p-[clamp(0.625rem,1.8vh,1.25rem)]">
 			{/* Left half: power + brightness */}
-			<section class="flex flex-1 items-center justify-center gap-[6vw] rounded-3xl border border-blue-400/10 bg-surface/50">
+			<section class="relative flex flex-1 items-center justify-center gap-[6vw] rounded-3xl border border-blue-400/10 bg-surface/50">
+				<ConnectionStatus connected={connected()} problem={problem()} />
 				<PowerButton
 					on={isOn()}
 					color={toHex(color())}

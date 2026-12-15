@@ -1,3 +1,5 @@
+import type { LightColor, Preset } from "./color";
+
 async function post(path: string, body?: unknown): Promise<boolean> {
 	try {
 		const res = await fetch(path, {
@@ -50,3 +52,54 @@ export const sendTemperature = throttle(
 	(mireds: number) => post("/api/light/temperature", { mireds }),
 	120,
 );
+
+/** What GET /api/light returns: the bulb's state as the server last saw it. */
+export type LightState = {
+	connected: boolean;
+	/** Why it isn't connected, e.g. "Connecting…" or "Bulb unreachable: …". */
+	problem: string | null;
+	on: boolean | null;
+	/** 1–100 */
+	brightness: number | null;
+	color: { hex: string } | { mireds: number } | null;
+};
+
+/** Asks the server for the bulb's state. Returns null if the server itself can't be reached. */
+export async function fetchLight(): Promise<LightState | null> {
+	try {
+		const res = await fetch("/api/light");
+		return res.ok ? await res.json() : null;
+	} catch {
+		return null;
+	}
+}
+
+/** Saved color slots and presets, as stored on the server (null = empty slot). */
+export type SavedSlots = {
+	colors: (LightColor | null)[];
+	presets: (Preset | null)[];
+};
+
+/** Loads saved slots from the server. Returns null if it can't be reached. */
+export async function fetchSaved(): Promise<SavedSlots | null> {
+	try {
+		const res = await fetch("/api/saved");
+		return res.ok ? await res.json() : null;
+	} catch {
+		return null;
+	}
+}
+
+/** Saves all slots to the server. Returns whether it worked. */
+export async function putSaved(saved: SavedSlots): Promise<boolean> {
+	try {
+		const res = await fetch("/api/saved", {
+			method: "PUT",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify(saved),
+		});
+		return res.ok;
+	} catch {
+		return false;
+	}
+}

@@ -1,0 +1,190 @@
+# Pi5 Hue Control
+
+A touchscreen panel for a Raspberry Pi 5 that controls a Philips Hue **Bluetooth** bulb directly, without a Hue Bridge: power, brightness, color, white temperature, saved colors and presets.
+
+It is a small web app in a full-screen window:
+
+| Part | What it does |
+|---|---|
+| `frontend/` | The UI (Solid + TypeScript + Tailwind). Built into `frontend/dist/`. |
+| `main.py` | FastAPI server: serves the UI and the `/api/...` endpoints. |
+| `light.py` | The server's one Bluetooth connection to the bulb (uses [HueBLE](https://hueble.readthedocs.io/)). |
+| `colors.py` | Converts screen colors (`#rrggbb`) to Hue's XY colors. |
+| `run.py` | Starts the server and opens the full-screen window (pywebview + Qt). |
+| `scripts/` | `find_lights.py` and `test_light.py`, for setting up the bulb. |
+| `config.json` | Your bulb's address (yours only, not in git). |
+| `saved.json` | Saved colors and presets (yours only, not in git). |
+
+## What you need
+
+- A **Raspberry Pi 5** with a touchscreen.
+- **Raspberry Pi OS (64-bit) "Trixie"** or newer, desktop version. The older "Bookworm" release won't work: the window uses Qt 6.12, whose Pi packages need a newer system library (glibc 2.39+) than Bookworm has. Check on the Pi:
+  ```bash
+  uname -m          # must print aarch64 (64-bit)
+  ldd --version     # first line must end in 2.39 or higher
+  ```
+- A Hue **Bluetooth** bulb, already set up in the Hue phone app.
+
+## 1. Bluetooth on the Pi
+
+The server talks to the bulb through BlueZ, Linux's Bluetooth service.
+
+```bash
+# Is the Bluetooth service running? Look for "active (running)".
+systemctl status bluetooth
+# If not, start it now and on every boot:
+sudo systemctl enable --now bluetooth
+
+# Is the radio switched on? Look for "Powered: yes".
+bluetoothctl show | grep Powered
+# If it says "no", or rfkill shows "Soft blocked: yes":
+rfkill unblock bluetooth
+```
+
+Your user may need to be in the `bluetooth` group to use Bluetooth without `sudo`. Check with `groups`. If `bluetooth` isn't listed:
+
+```bash
+sudo usermod -aG bluetooth $USER
+# Group changes apply after you log out and back in (or reboot).
+```
+
+## 2. Get the code and set up Python
+
+```bash
+sudo apt install git python3-venv
+cd ~
+git clone https://github.com/Zieuro/Pi5-Hue-Control.git
+cd Pi5-Hue-Control
+
+# A "virtual environment": a private folder of Python packages for this
+# project, so they don't mix with the system's.
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+```
+
+The install downloads Qt (a few hundred MB), so give it a few minutes.
+
+## 3. Build the UI
+
+The UI is TypeScript and has to be built into plain HTML/JS once, and again after every change to `frontend/`. The build tool is [Bun](https://bun.sh).
+
+```bash
+# Install Bun (its official installer), then open a new terminal so `bun` is found.
+curl -fsSL https://bun.sh/install | bash
+
+cd ~/Pi5-Hue-Control/frontend
+bun install          # download the UI's packages (first time, and after they change)
+bun run build        # writes frontend/dist/
+```
+
+**Alternative:** build on your desktop instead and copy the result to the Pi:
+```bash
+# on the desktop, in the project folder:
+cd frontend && bun run build && cd ..
+rsync -a --delete frontend/dist/ <user>@<pi-hostname>.local:~/Pi5-Hue-Control/frontend/dist/
+```
+
+## 4. Connect the bulb
+
+The Pi is a new device to the bulb, so it has to pair once, even if your desktop already did.
+
+1. **Put the bulb in pairing mode:** Hue app → Settings → Voice Assistants → Amazon Alexa (or Google Home) → Make Discoverable. Then **close the Hue app**: the bulb accepts only one Bluetooth connection at a time.
+2. **Find it:**
+   ```bash
+   cd ~/Pi5-Hue-Control
+   .venv/bin/python scripts/find_lights.py
+   ```
+   You should see your bulb's name, address and signal strength. Around −60 dBm is good. Below −80 dBm connections often fail.
+3. **Save the address:**
+   ```bash
+   cp config.example.json config.json
+   nano config.json          # put your bulb's address in "light_address"
+   ```
+   Leave `"bluetooth_adapter": null`: the Pi has one built-in adapter. Set it (e.g. `"hci1"`) only if you add a USB Bluetooth dongle, and pick whichever adapter `find_lights.py` shows with the stronger signal.
+4. **Test it.** The bulb should switch off for 3 seconds and back on:
+   ```bash
+   .venv/bin/python scripts/test_light.py
+   ```
+
+## 5. Run it
+
+```bash
+cd ~/Pi5-Hue-Control
+.venv/bin/python run.py              # full screen
+.venv/bin/python run.py --windowed   # 1024×600 window, handy for testing
+```
+
+Within about 10 seconds the terminal should print `light: Connected to <address>`, and the "Connecting…" badge in the UI's top-left corner disappears.
+
+To stop it, close the window (Alt+F4 in most setups) or press Ctrl+C in the terminal. Over SSH, `pkill -f run.py` stops it.
+
+## 6. Start automatically at boot
+
+Raspberry Pi OS's desktop runs on **labwc**, which runs the commands in `~/.config/labwc/autostart` each time you log in to the desktop.
+
+1. **Log in automatically**, so the panel starts without a keyboard: `sudo raspi-config` → System Options → Boot / Auto Login → **Desktop Autologin**.
+2. **Create the autostart file:**
+   ```bash
+   mkdir -p ~/.config/labwc
+   nano ~/.config/labwc/autostart
+   ```
+   with this line:
+   ```sh
+   sh -c 'cd ~/Pi5-Hue-Control && mv -f panel.log panel.log.1 2>/dev/null; exec .venv/bin/python -u run.py > panel.log 2>&1' &
+   ```
+   Piece by piece:
+   - `cd ~/Pi5-Hue-Control`: run from the project folder.
+   - `mv -f panel.log panel.log.1`: keep the previous run's log as `panel.log.1`, so the log can't grow forever.
+   - `-u`: write output straight to the log instead of in delayed chunks.
+   - `> panel.log 2>&1`: send all output, including errors, to `panel.log`.
+   - The final `&`: run in the background, so the rest of the desktop keeps starting.
+3. **Reboot** (`sudo reboot`). The panel should open full screen on its own.
+
+If the taskbar or desktop background disappear after this, your autostart file has replaced the system's default one. For a dedicated panel that's usually what you want. To keep them, copy the lines from `/etc/xdg/labwc/autostart` into your file above the panel line.
+
+## Logs
+
+Everything the server prints goes to `~/Pi5-Hue-Control/panel.log` when autostarted, or to the terminal when you start it by hand. The previous run's log is `panel.log.1`.
+
+```bash
+tail -f ~/Pi5-Hue-Control/panel.log         # watch live (Ctrl+C to stop watching)
+grep -E "light|ERROR" ~/Pi5-Hue-Control/panel.log   # just bulb events and errors
+```
+
+Useful lines to look for:
+- `light: Connected to …`: the bulb connected.
+- `light: Bulb unreachable: … (retrying in …s)`: it couldn't connect, and why.
+- `Unreadable saved.json, moved to saved.json.broken`: the saved slots file was damaged and set aside.
+
+The log also records every request the UI makes, including its two status checks every 5 seconds: about 35,000 lines (roughly 3–4 MB) a day. It's cleared on each restart, so it won't fill the SD card unless the panel runs for months without a reboot.
+
+## Updating
+
+```bash
+cd ~/Pi5-Hue-Control
+git pull
+.venv/bin/pip install -r requirements.txt    # if requirements.txt changed
+cd frontend && bun install && bun run build  # if anything in frontend/ changed
+```
+Then restart the panel (reboot, or `pkill -f run.py` and start it again).
+
+## Troubleshooting
+
+**"Bulb unreachable" in the UI**
+- Hover over or tap the badge to see the reason, or check `panel.log`.
+- Close the Hue app on your phone: it may be holding the bulb's only connection.
+- Check the bulb has power (a wall switch turns Bluetooth off too).
+- Run `scripts/find_lights.py` to check the signal. If it's weak, move the Pi or bulb, or use a USB Bluetooth adapter and set `"bluetooth_adapter"`.
+- After a factory reset, or if it never connected on this Pi, pair again (step 4).
+
+**Errors mentioning permissions, `org.bluez` or D-Bus**
+Your user probably can't use Bluetooth: add it to the `bluetooth` group (step 1) and log out and back in.
+
+**`pip install` says no matching version of PySide6**
+The OS is too old or 32-bit; see [What you need](#what-you-need).
+
+**The window doesn't open: "Could not load the Qt platform plugin"**
+Qt is missing a system library. The message names the plugin. For `xcb`, run `sudo apt install libxcb-cursor0`. Run `run.py` from a terminal on the Pi's desktop to see the full error.
+
+**The UI shows old colors or the page is blank**
+Rebuild the UI (`cd frontend && bun run build`) and restart the panel.

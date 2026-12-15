@@ -33,6 +33,23 @@ export function hsToHex({ h, s }: Hs): string {
 }
 
 /**
+ * Converts `#rrggbb` to a wheel color: the reverse of hsToHex. The wheel has
+ * no darkness axis (brightness is separate), so only hue and saturation are kept.
+ */
+export function hexToHs(hex: string): Hs {
+	const [r, g, b] = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255);
+	const max = Math.max(r, g, b);
+	const range = max - Math.min(r, g, b);
+	let h = 0;
+	if (range > 0) {
+		if (max === r) h = ((g - b) / range) % 6;
+		else if (max === g) h = (b - r) / range + 2;
+		else h = (r - g) / range + 4;
+	}
+	return { h: (h * 60 + 360) % 360, s: max === 0 ? 0 : range / max };
+}
+
+/**
  * On-screen colors for whites across the range. Exaggerated a little
  * past true blackbody color so cool and warm are easy to tell apart.
  */

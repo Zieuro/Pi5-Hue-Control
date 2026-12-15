@@ -1,1 +1,19 @@
-__pycache__
+# Python
+.venv/
+__pycache__/
+
+# Frontend (also covered by frontend/.gitignore)
+node_modules/
+dist/
+
+# Local settings (bulb address); see config.example.json
+config.json
+
+# Saved colors and presets (personal data, managed by main.py)
+saved.json
+.saved-*.tmp
+saved.json.broken
+
+# Panel output when autostarted (see README)
+panel.log
+panel.log.1
