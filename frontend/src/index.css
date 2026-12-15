@@ -26,3 +26,86 @@
     -webkit-tap-highlight-color: transparent;
   }
 }
+
+/*
+ * Brightness bar fill, tinted with the light's current color.
+ * Registering --fill-color as a <color> lets the browser animate it, so the
+ * gradient fades between colors (gradients themselves can't be animated).
+ */
+@property --fill-color {
+  syntax: "<color>";
+  inherits: false;
+  initial-value: #3b82f6;
+}
+
+.brightness-fill {
+  /* Dark version of the color at the bottom, full color at the top. */
+  background: linear-gradient(
+    to top,
+    color-mix(in oklab, var(--fill-color) 30%, black),
+    color-mix(in oklab, var(--fill-color) 75%, black) 45%,
+    var(--fill-color)
+  );
+  transition:
+    --fill-color 300ms ease,
+    clip-path 80ms linear,
+    opacity 500ms ease,
+    filter 500ms ease;
+}
+
+/* Pairing scan: a bar that fills over the scan's ~10 seconds. */
+@keyframes scan-progress {
+  from {
+    width: 0%;
+  }
+  to {
+    width: 100%;
+  }
+}
+
+.scan-progress {
+  animation: scan-progress 10s linear forwards;
+}
+
+/* ---- Screen transitions (started by lib/transition.ts) ----------------
+   During a transition the browser shows pictures of the old and new screen
+   as ::view-transition-old(name) / ::view-transition-new(name), one pair per
+   named part: "main-screen", "screen-card" (the box) and "screen-content"
+   (what's inside the box). Everything unnamed is "root" (just the background). */
+::view-transition-group(*) {
+  animation-duration: 380ms;
+  animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Card to card: the box stretches to its new height... */
+::view-transition-old(screen-card),
+::view-transition-new(screen-card) {
+  block-size: 100%;
+}
+/* The contents travel inside the box (view-transition-group: nearest on them)
+   and are clipped to it, so nothing hangs outside while the box shrinks... */
+::view-transition-group-children(screen-card) {
+  overflow: clip;
+  border-radius: 1.5rem;
+}
+/* ...while the old contents fade out quickly and the new ones rise in. */
+::view-transition-old(screen-content) {
+  animation: vt-fade-out 120ms ease-in both;
+}
+::view-transition-new(screen-content) {
+  animation: vt-rise-in 380ms cubic-bezier(0.22, 1, 0.36, 1) 90ms both;
+}
+
+/* A part that only exists on one side (main screen <-> a card): the old one
+   shrinks away and the new one grows in just after. */
+::view-transition-old(*):only-child {
+  animation: vt-shrink-out 220ms ease-in both;
+}
+::view-transition-new(*):only-child {
+  animation: vt-grow-in 420ms cubic-bezier(0.22, 1, 0.36, 1) 120ms both;
+}
+
+@keyframes vt-fade-out { to { opacity: 0; } }
+@keyframes vt-rise-in { from { opacity: 0; transform: translateY(10px); } }
+@keyframes vt-shrink-out { to { opacity: 0; transform: scale(0.97); } }
+@keyframes vt-grow-in { from { opacity: 0; transform: scale(0.96) translateY(8px); } }

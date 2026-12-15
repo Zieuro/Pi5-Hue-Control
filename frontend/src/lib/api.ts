@@ -55,8 +55,10 @@ export const sendTemperature = throttle(
 
 /** What GET /api/light returns: the bulb's state as the server last saw it. */
 export type LightState = {
-	connected: boolean;
-	/** Why it isn't connected, e.g. "Connecting…" or "Bulb unreachable: …". */
+	status: "unpaired" | "connecting" | "connected" | "unreachable";
+	/** The paired light's name, e.g. "Bedroom Lamp" (null if unpaired or not known yet). */
+	name: string | null;
+	/** Why it's unreachable (only set when status is "unreachable"). */
 	problem: string | null;
 	on: boolean | null;
 	/** 1–100 */
@@ -103,3 +105,43 @@ export async function putSaved(saved: SavedSlots): Promise<boolean> {
 		return false;
 	}
 }
+
+// ---- Pairing ------------------------------------------------------------------
+
+/** A light found by a pairing scan. `signal` is in dBm: about -60 is good, below -80 is weak. */
+export type FoundLight = { name: string; address: string; signal: number };
+
+/** Either the server's answer, or a message saying what went wrong. */
+export type Result<T> = { ok: true; data: T } | { ok: false; error: string };
+
+async function call<T>(path: string, body?: unknown): Promise<Result<T>> {
+	try {
+		const res = await fetch(path, {
+			method: "POST",
+			headers: body ? { "Content-Type": "application/json" } : undefined,
+			body: body ? JSON.stringify(body) : undefined,
+		});
+		const json = await res.json().catch(() => null);
+		if (res.ok) return { ok: true, data: json as T };
+		// FastAPI puts the reason in "detail" (a list when the request itself was invalid).
+		const detail = json?.detail;
+		return {
+			ok: false,
+			error: typeof detail === "string" ? detail : `Something went wrong (error ${res.status}).`,
+		};
+	} catch {
+		return { ok: false, error: "The panel's server isn't responding." };
+	}
+}
+
+/** Listens for Hue lights for about 10 seconds. Strongest signal first. */
+export const scanLights = () => call<FoundLight[]>("/api/pair/scan");
+
+/** Connects to a light and makes it the paired light. Can take up to a minute. */
+export const pairLight = (address: string) => call<LightState>("/api/pair", { address });
+
+/** Disconnects and forgets the paired light. */
+export const forgetLight = () => call<LightState>("/api/pair/forget");
+
+/** Tries to reconnect to the paired light now. */
+export const retryLight = () => call<LightState>("/api/pair/retry");

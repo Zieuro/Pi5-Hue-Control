@@ -10,10 +10,11 @@ It is a small web app in a full-screen window:
 | `main.py` | FastAPI server: serves the UI and the `/api/...` endpoints. |
 | `light.py` | The server's one Bluetooth connection to the bulb (uses [HueBLE](https://hueble.readthedocs.io/)). |
 | `colors.py` | Converts screen colors (`#rrggbb`) to Hue's XY colors. |
+| `state.py` | Reads and safely writes the files in `data/`. |
 | `run.py` | Starts the server and opens the full-screen window (pywebview + Qt). |
-| `scripts/` | `find_lights.py` and `test_light.py`, for setting up the bulb. |
-| `config.json` | Your bulb's address (yours only, not in git). |
-| `saved.json` | Saved colors and presets (yours only, not in git). |
+| `scripts/` | `find_lights.py` and `test_light.py`, for checking Bluetooth by hand. |
+| `data/state.json` | Which bulb is paired (written by the pairing screen; yours only, not in git). |
+| `data/saved.json` | Saved colors and presets (yours only, not in git). |
 
 ## What you need
 
@@ -84,29 +85,7 @@ cd frontend && bun run build && cd ..
 rsync -a --delete frontend/dist/ <user>@<pi-hostname>.local:~/Pi5-Hue-Control/frontend/dist/
 ```
 
-## 4. Connect the bulb
-
-The Pi is a new device to the bulb, so it has to pair once, even if your desktop already did.
-
-1. **Put the bulb in pairing mode:** Hue app → Settings → Voice Assistants → Amazon Alexa (or Google Home) → Make Discoverable. Then **close the Hue app**: the bulb accepts only one Bluetooth connection at a time.
-2. **Find it:**
-   ```bash
-   cd ~/Pi5-Hue-Control
-   .venv/bin/python scripts/find_lights.py
-   ```
-   You should see your bulb's name, address and signal strength. Around −60 dBm is good. Below −80 dBm connections often fail.
-3. **Save the address:**
-   ```bash
-   cp config.example.json config.json
-   nano config.json          # put your bulb's address in "light_address"
-   ```
-   Leave `"bluetooth_adapter": null`: the Pi has one built-in adapter. Set it (e.g. `"hci1"`) only if you add a USB Bluetooth dongle, and pick whichever adapter `find_lights.py` shows with the stronger signal.
-4. **Test it.** The bulb should switch off for 3 seconds and back on:
-   ```bash
-   .venv/bin/python scripts/test_light.py
-   ```
-
-## 5. Run it
+## 4. Run it and pair the bulb
 
 ```bash
 cd ~/Pi5-Hue-Control
@@ -114,9 +93,31 @@ cd ~/Pi5-Hue-Control
 .venv/bin/python run.py --windowed   # 1024×600 window, handy for testing
 ```
 
-Within about 10 seconds the terminal should print `light: Connected to <address>`, and the "Connecting…" badge in the UI's top-left corner disappears.
+The first time, the panel shows **Pair your Hue light**. The Pi is a new device to the bulb, so it has to pair once, even if another computer already did.
 
-To stop it, close the window (Alt+F4 in most setups) or press Ctrl+C in the terminal. Over SSH, `pkill -f run.py` stops it.
+1. **Put the bulb in pairing mode:** Hue app → Settings → Voice Assistants → Amazon Alexa (or Google Home) → Make Discoverable. If the bulb isn't in the Hue app, factory-reset it instead.
+2. **Close the Hue app**: the bulb accepts only one Bluetooth connection at a time.
+3. Tap **Scan for lights**. After about 10 seconds the lights in range appear as cards, with signal bars. Tap yours.
+4. **Pairing…** can take up to a minute and a half. When it's done the main screen opens.
+
+The panel remembers the bulb in `data/state.json` and reconnects on its own at every start. To switch bulbs, tap the bulb's name in the top-left corner of the main screen → **Forget**, and pair again. Your saved colors and presets are kept.
+
+If the Pi has more than one Bluetooth adapter (e.g. a USB dongle), the scan listens on all of them and pairing uses whichever heard the bulb best.
+
+To stop the panel, close the window (Alt+F4 in most setups) or press Ctrl+C in the terminal. Over SSH, `pkill -f run.py` stops it.
+
+## 5. Checking Bluetooth by hand (optional)
+
+If pairing from the screen doesn't work, these scripts show what's going on. Stop the panel first (it holds the bulb's connection).
+
+```bash
+cd ~/Pi5-Hue-Control
+.venv/bin/python scripts/find_lights.py    # every Hue bulb in range, with signal per adapter
+.venv/bin/python scripts/test_light.py     # switches the paired bulb off for 3 s and back on
+.venv/bin/python scripts/test_light.py AA:BB:CC:DD:EE:FF --adapter hci1   # a specific bulb/adapter
+```
+
+Around −60 dBm is a good signal. Below −80 dBm connections often fail.
 
 ## 6. Start automatically at boot
 
@@ -152,11 +153,12 @@ grep -E "light|ERROR" ~/Pi5-Hue-Control/panel.log   # just bulb events and error
 ```
 
 Useful lines to look for:
+- `light: Paired with …` / `light: Forgot …`: the pairing screen's actions.
 - `light: Connected to …`: the bulb connected.
-- `light: Bulb unreachable: … (retrying in …s)`: it couldn't connect, and why.
+- `light: Can't reach …: … (retrying in …s)`: it couldn't connect, and why.
 - `Unreadable saved.json, moved to saved.json.broken`: the saved slots file was damaged and set aside.
 
-The log also records every request the UI makes, including its two status checks every 5 seconds: about 35,000 lines (roughly 3–4 MB) a day. It's cleared on each restart, so it won't fill the SD card unless the panel runs for months without a reboot.
+The log also records every request the UI makes, including its two status checks every 3 seconds: about 58,000 lines (roughly 5–6 MB) a day. It's cleared on each restart, so it won't fill the SD card unless the panel runs for months without a reboot.
 
 ## Updating
 
@@ -170,12 +172,16 @@ Then restart the panel (reboot, or `pkill -f run.py` and start it again).
 
 ## Troubleshooting
 
-**"Bulb unreachable" in the UI**
-- Hover over or tap the badge to see the reason, or check `panel.log`.
+**"Can't reach …" screen**
+- The screen shows the reason under the title; `panel.log` has more. Tap **Retry** to try again right away (it also keeps trying on its own).
 - Close the Hue app on your phone: it may be holding the bulb's only connection.
 - Check the bulb has power (a wall switch turns Bluetooth off too).
-- Run `scripts/find_lights.py` to check the signal. If it's weak, move the Pi or bulb, or use a USB Bluetooth adapter and set `"bluetooth_adapter"`.
-- After a factory reset, or if it never connected on this Pi, pair again (step 4).
+- Check the signal (step 5). If it's weak, move the Pi or bulb, or add a USB Bluetooth adapter and pair again.
+- After a factory reset of the bulb, tap **Pair a different light** and pair it again (step 4).
+
+**Scan finds nothing**
+- The bulb must be in pairing mode (step 4) and powered, and the Hue app closed.
+- Check Bluetooth is on (step 1).
 
 **Errors mentioning permissions, `org.bluez` or D-Bus**
 Your user probably can't use Bluetooth: add it to the `bluetooth` group (step 1) and log out and back in.

@@ -1,7 +1,9 @@
-import { createEffect, createSignal, onCleanup } from "solid-js";
+import { createEffect, createSignal, Match, onCleanup, Switch, untrack } from "solid-js";
 import { BrightnessSlider } from "./components/BrightnessSlider";
 import { ColorWheel } from "./components/ColorWheel";
-import { ConnectionStatus } from "./components/ConnectionStatus";
+import { ConnectionScreen } from "./components/ConnectionScreen";
+import { ForgetLightButton } from "./components/ForgetLightButton";
+import { PairingScreen } from "./components/PairingScreen";
 import { Panel } from "./components/Panel";
 import { PowerButton } from "./components/PowerButton";
 import { Presets } from "./components/Presets";
@@ -10,8 +12,10 @@ import { WhiteBar } from "./components/WhiteBar";
 import {
 	fetchLight,
 	fetchSaved,
+	forgetLight,
 	type LightState,
 	putSaved,
+	retryLight,
 	type SavedSlots,
 	sendBrightness,
 	sendColor,
@@ -28,14 +32,15 @@ import {
 	type Preset,
 	toHex,
 } from "./lib/color";
+import { withTransition } from "./lib/transition";
 
 /** This screen's last color and brightness, shown until the bulb reports in. */
 const STORAGE_KEY = "light-panel:v2";
 /** Older format that also held saved slots; read once to move them to the server. */
 const LEGACY_KEY = "light-panel:v1";
 
-/** How often to ask the server whether the bulb is connected, in ms. */
-const POLL_MS = 5000;
+/** How often to ask the server about the light (and saved slots), in ms. */
+const POLL_MS = 3000;
 
 type Local = { color: LightColor; brightness: number };
 
@@ -121,8 +126,12 @@ export default function App() {
 	const [editingPresets, setEditingPresets] = createSignal(false);
 	const [colorFlash, flashColor] = createFlash();
 	const [presetFlash, flashPreset] = createFlash();
-	const [connected, setConnected] = createSignal(false);
-	const [problem, setProblem] = createSignal<string | null>("Connecting…");
+	// The light's status picks the screen. null = no answer from the server yet.
+	const [status, setStatus] = createSignal<LightState["status"] | null>(null);
+	const [lightName, setLightName] = createSignal<string | null>(null);
+	const [problem, setProblem] = createSignal<string | null>(null);
+	// True while pairing a different light from the "Can't reach" screen.
+	const [choosingNew, setChoosingNew] = createSignal(false);
 
 	/** The active white in mireds, or null when a wheel color is active. */
 	const white = () => {
@@ -202,26 +211,44 @@ export default function App() {
 		else if (s.color) setColorState(hexToHs(s.color.hex));
 	}
 
-	// Only true -> false -> true changes matter below, so track the last answer here
-	// rather than reading the `connected` signal (which updates a moment later).
+	// Only "just connected" matters below, so track the last answer here
+	// rather than reading the `status` signal (which updates a moment later).
 	let wasConnected = false;
 
-	/** Asks the server about the bulb and updates the status pill. */
-	async function refresh() {
-		loadSlots();
-		const s = await fetchLight();
+	/** Takes a state from the server: picks the screen, and loads the light's settings on connect. */
+	function applyStatus(s: LightState | null) {
 		if (!s) {
 			wasConnected = false;
-			setConnected(false);
-			setProblem("Bulb unreachable: the server isn't responding");
+			setStatus("unreachable");
+			setProblem("The panel's server isn't responding.");
 			return;
 		}
-		// Take the bulb's state when it (re)connects: on startup, and after a
-		// dropout. Not on every poll, or it would fight you mid-drag.
-		if (s.connected && !wasConnected) applyLightState(s);
-		wasConnected = s.connected;
-		setConnected(s.connected);
+		// Take the light's state when it (re)connects: on startup, after pairing,
+		// and after a dropout. Not on every poll, or it would fight you mid-drag.
+		const isConnected = s.status === "connected";
+		if (isConnected && !wasConnected) applyLightState(s);
+		wasConnected = isConnected;
+		setStatus(s.status);
+		setLightName(s.name);
 		setProblem(s.problem);
+	}
+
+	/** Asks the server about the light (and saved slots). Runs every few seconds. */
+	async function refresh() {
+		loadSlots();
+		applyStatus(await fetchLight());
+	}
+
+	async function retry() {
+		const result = await retryLight();
+		if (result.ok) applyStatus(result.data);
+		else await refresh();
+	}
+
+	async function forget() {
+		const result = await forgetLight();
+		if (result.ok) applyStatus(result.data);
+		else await refresh();
 	}
 
 	refresh();
@@ -253,96 +280,144 @@ export default function App() {
 		if (!isOn()) setPower(true);
 	}
 
+	// ---- Which screen to show ------------------------------------------
+	// `wanted` is the screen that matches the light's status right now;
+	// `screen` follows it, but each change runs as an animated transition.
+	type Screen = "pairing" | "main" | "connecting" | "unreachable";
+	const wanted = (): Screen => {
+		if (choosingNew() || status() === "unpaired") return "pairing";
+		if (status() === "connected") return "main";
+		return status() === "unreachable" ? "unreachable" : "connecting";
+	};
+	const [screen, setScreen] = createSignal<Screen>(untrack(wanted));
+	createEffect(wanted, (next) => {
+		if (next !== untrack(screen)) withTransition(() => setScreen(next));
+	});
+
 	return (
-		<main class="flex h-full gap-[clamp(0.625rem,1.8vh,1.25rem)] p-[clamp(0.625rem,1.8vh,1.25rem)]">
-			{/* Left half: power + brightness */}
-			<section class="relative flex flex-1 items-center justify-center gap-[6vw] rounded-3xl border border-blue-400/10 bg-surface/50">
-				<ConnectionStatus connected={connected()} problem={problem()} />
-				<PowerButton
-					on={isOn()}
-					color={toHex(color())}
-					brightness={brightness()}
-					onToggle={() => setPower(!isOn())}
+		<Switch>
+			<Match when={screen() === "pairing"}>
+				<PairingScreen
+					onPaired={(s) => {
+						setChoosingNew(false);
+						applyStatus(s);
+					}}
+					onCancel={choosingNew() ? () => setChoosingNew(false) : undefined}
 				/>
-				<BrightnessSlider value={brightness()} on={isOn()} onChange={setBrightness} />
-			</section>
-
-			{/* Right half: whites + wheel, saved colors, presets */}
-			<div class="flex min-w-0 flex-1 flex-col gap-[clamp(0.625rem,1.8vh,1.25rem)]">
-				<Panel
-					title="Color"
-					class="flex-1"
-					aside={
-						<span class="flex items-center gap-2 font-mono text-blue-100/60 uppercase">
-							<span
-								class="size-3 rounded-full border border-white/30"
-								style={{ background: toHex(color()) }}
-							/>
-							{describe(color())}
-						</span>
-					}
-				>
-					<div class="flex h-full flex-col gap-[clamp(0.5rem,1.5vh,1rem)]">
-						<WhiteBar
-							value={white()}
-							onChange={(ct) => setColor({ ct })}
-						/>
-						<div class="min-h-0 flex-1">
-							<ColorWheel
-								value={wheelColor()}
-								onChange={setColor}
-							/>
-						</div>
-					</div>
-				</Panel>
-
-				<Panel
-					title="Saved colors"
-					class="shrink-0"
-					aside={
-						<EditToggle
-							editing={editingColors()}
-							onToggle={() => setEditingColors(!editingColors())}
-						/>
-					}
-				>
-					<SavedColors
-						slots={colors()}
-						flash={colorFlash()}
-						editing={editingColors()}
-						onApply={setColor}
-						onSave={(i) => {
-							setColors((prev) => replaceAt(prev, i, color()));
-							flashColor(i);
-						}}
-						onClear={(i) => setColors((prev) => replaceAt(prev, i, null))}
-					/>
-				</Panel>
-
-				<Panel
-					title="Presets"
-					class="shrink-0"
-					aside={
-						<EditToggle
-							editing={editingPresets()}
-							onToggle={() => setEditingPresets(!editingPresets())}
-						/>
-					}
-				>
-					<Presets
-						slots={presets()}
-						flash={presetFlash()}
-						editing={editingPresets()}
-						onApply={applyPreset}
-						onSave={(i) => {
-							const p: Preset = { ...color(), brightness: brightness() };
-							setPresets((prev) => replaceAt(prev, i, p));
-							flashPreset(i);
-						}}
-						onClear={(i) => setPresets((prev) => replaceAt(prev, i, null))}
-					/>
-				</Panel>
-			</div>
-		</main>
+			</Match>
+			<Match when={screen() === "main"}>{mainScreen()}</Match>
+			<Match when={true}>
+				<ConnectionScreen
+					status={screen() === "unreachable" ? "unreachable" : "connecting"}
+					name={lightName()}
+					problem={problem()}
+					onRetry={retry}
+					onPairDifferent={() => setChoosingNew(true)}
+				/>
+			</Match>
+		</Switch>
 	);
+
+	/** The main controls, shown while the light is connected. */
+	function mainScreen() {
+		return (
+			<main class="flex h-full gap-[clamp(0.625rem,1.8vh,1.25rem)] p-[clamp(0.625rem,1.8vh,1.25rem)] [view-transition-name:main-screen]">
+				{/* Left half: power + brightness */}
+				<section class="relative flex flex-1 items-center justify-center gap-[6vw] rounded-3xl border border-blue-400/10 bg-surface/50">
+					<div class="absolute top-4 left-4 right-4 flex">
+						<ForgetLightButton name={lightName()} onForget={forget} />
+					</div>
+					<PowerButton
+						on={isOn()}
+						color={toHex(color())}
+						brightness={brightness()}
+						onToggle={() => setPower(!isOn())}
+					/>
+					<BrightnessSlider
+						value={brightness()}
+						on={isOn()}
+						color={toHex(color())}
+						onChange={setBrightness}
+					/>
+				</section>
+
+				{/* Right half: whites + wheel, saved colors, presets */}
+				<div class="flex min-w-0 flex-1 flex-col gap-[clamp(0.625rem,1.8vh,1.25rem)]">
+					<Panel
+						title="Color"
+						class="flex-1"
+						aside={
+							<span class="flex items-center gap-2 font-mono text-blue-100/60 uppercase">
+								<span
+									class="size-3 rounded-full border border-white/30"
+									style={{ background: toHex(color()) }}
+								/>
+								{describe(color())}
+							</span>
+						}
+					>
+						<div class="flex h-full flex-col gap-[clamp(0.5rem,1.5vh,1rem)]">
+							<WhiteBar
+								value={white()}
+								onChange={(ct) => setColor({ ct })}
+							/>
+							<div class="min-h-0 flex-1">
+								<ColorWheel
+									value={wheelColor()}
+									onChange={setColor}
+								/>
+							</div>
+						</div>
+					</Panel>
+
+					<Panel
+						title="Saved colors"
+						class="shrink-0"
+						aside={
+							<EditToggle
+								editing={editingColors()}
+								onToggle={() => setEditingColors(!editingColors())}
+							/>
+						}
+					>
+						<SavedColors
+							slots={colors()}
+							flash={colorFlash()}
+							editing={editingColors()}
+							onApply={setColor}
+							onSave={(i) => {
+								setColors((prev) => replaceAt(prev, i, color()));
+								flashColor(i);
+							}}
+							onClear={(i) => setColors((prev) => replaceAt(prev, i, null))}
+						/>
+					</Panel>
+
+					<Panel
+						title="Presets"
+						class="shrink-0"
+						aside={
+							<EditToggle
+								editing={editingPresets()}
+								onToggle={() => setEditingPresets(!editingPresets())}
+							/>
+						}
+					>
+						<Presets
+							slots={presets()}
+							flash={presetFlash()}
+							editing={editingPresets()}
+							onApply={applyPreset}
+							onSave={(i) => {
+								const p: Preset = { ...color(), brightness: brightness() };
+								setPresets((prev) => replaceAt(prev, i, p));
+								flashPreset(i);
+							}}
+							onClear={(i) => setPresets((prev) => replaceAt(prev, i, null))}
+						/>
+					</Panel>
+				</div>
+			</main>
+		);
+	}
 }

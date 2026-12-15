@@ -63,9 +63,8 @@ async def main() -> None:
             print(f"      {adapter}: {rssi} dBm{note}")
 
     print("\nSignal: around -60 is good, -70 is fine, below -80 connections often fail.")
-    print('Put the address in config.json as "light_address".')
-    if len(adapters) > 1:
-        print('You have several adapters: put the strongest in config.json as "bluetooth_adapter".')
+    print("To test one: scripts/test_light.py <address> --adapter <strongest adapter>")
+    print("(The app's pairing screen does this scan itself and picks the best adapter.)")
 
 
 if __name__ == "__main__":

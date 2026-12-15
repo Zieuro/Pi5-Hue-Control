@@ -5,8 +5,10 @@ Bluetooth connection works before the server uses it.
 Run from the project folder, with the address (and adapter, if you have
 more than one) from find_lights.py:
   .venv/bin/python scripts/test_light.py AA:BB:CC:DD:EE:FF --adapter hci1
-or, once they're saved in config.json, with no arguments:
+or with no arguments, to test the light paired in the app (data/state.json):
   .venv/bin/python scripts/test_light.py
+
+Stop the panel (run.py) first: the bulb takes one connection at a time.
 """
 
 import argparse
@@ -18,9 +20,9 @@ from bleak import BleakScanner
 
 import HueBLE
 
-# Lets this script import config.py from the project folder above it.
+# Lets this script import state.py from the project folder above it.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from config import bluetooth_adapter, light_address  # noqa: E402
+from state import load_state  # noqa: E402
 
 
 # BlueZ reports -127 when it has no signal reading, e.g. for a device it
@@ -97,14 +99,16 @@ async def toggle(light: HueBLE.HueBleLight, label: str) -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Toggle a Hue light off and on.")
-    parser.add_argument("address", nargs="?", help="bulb address (default: config.json)")
-    parser.add_argument("--adapter", help="Bluetooth adapter, e.g. hci1 (default: config.json)")
+    parser.add_argument("address", nargs="?", help="bulb address (default: the paired light)")
+    parser.add_argument("--adapter", help="Bluetooth adapter, e.g. hci1 (default: the paired light's)")
     args = parser.parse_args()
 
-    address = args.address or light_address()
+    paired = load_state()
+    address = args.address or paired.get("address")
     if not address:
         sys.exit(
             "Give an address: scripts/test_light.py AA:BB:CC:DD:EE:FF\n"
-            "or set light_address in config.json (copy config.example.json)."
+            "(find one with scripts/find_lights.py), or pair a light in the app first."
         )
-    asyncio.run(main(address, args.adapter or bluetooth_adapter()))
+    adapter = args.adapter or (paired.get("adapter") if address == paired.get("address") else None)
+    asyncio.run(main(address, adapter))

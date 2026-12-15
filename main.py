@@ -1,9 +1,6 @@
-import json
 import logging
 import os
-import tempfile
 from contextlib import asynccontextmanager
-from pathlib import Path
 from typing import Literal
 
 from fastapi import FastAPI, Request
@@ -11,15 +8,18 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
-from light import LightUnavailable, light
+from light import LightUnavailable, NotPaired, light
+from state import SAVED_PATH, atomic_write_json, migrate_old_files
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Runs once when the server starts: begin connecting in the background
+    # Runs once when the server starts. Move files from older versions into
+    # data/, then, if a bulb is paired, begin connecting in the background
     # (the server is usable straight away, the bulb joins when it's ready).
+    migrate_old_files()
     light.start()
     yield
     # Runs once when the server stops: disconnect cleanly.
@@ -34,6 +34,12 @@ async def light_unavailable(request: Request, exc: LightUnavailable):
     # Any endpoint that can't reach the bulb answers 503 "Service Unavailable"
     # with the reason, instead of crashing or hanging.
     return JSONResponse(status_code=503, content={"detail": str(exc)})
+
+
+@app.exception_handler(NotPaired)
+async def not_paired(request: Request, exc: NotPaired):
+    # 409 "Conflict": the request doesn't make sense in the current state.
+    return JSONResponse(status_code=409, content={"detail": str(exc)})
 
 
 class Brightness(BaseModel):
@@ -51,6 +57,39 @@ class Temperature(BaseModel):
 
 @app.get("/api/light")
 async def get_light():
+    return light.state()
+
+
+# ---- Pairing ------------------------------------------------------------------
+
+
+class PairRequest(BaseModel):
+    # A Bluetooth address, e.g. "CF:F3:4D:23:14:3B".
+    address: str = Field(pattern=r"^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
+
+
+@app.post("/api/pair/scan")
+async def pair_scan():
+    """Listens for about 10 seconds. Returns [{name, address, signal}], strongest first."""
+    return await light.scan()
+
+
+@app.post("/api/pair")
+async def pair(body: PairRequest):
+    """Connects to the light and saves it as the paired light only if that works."""
+    await light.pair(body.address)
+    return light.state()
+
+
+@app.post("/api/pair/forget")
+async def pair_forget():
+    await light.forget()
+    return light.state()
+
+
+@app.post("/api/pair/retry")
+async def pair_retry():
+    light.retry()
     return light.state()
 
 
@@ -80,10 +119,9 @@ async def set_light(state: Literal["on", "off"]):
 
 
 # ---- Saved colors and presets ----------------------------------------------
-# Kept in saved.json so every screen (the Pi's window, a desktop browser)
+# Kept in data/saved.json so every screen (the Pi's window, a desktop browser)
 # shares one copy, instead of each browser keeping its own in localStorage.
 
-SAVED_PATH = Path(__file__).parent / "saved.json"
 COLOR_SLOTS = 12
 PRESET_SLOTS = 6
 
@@ -131,28 +169,14 @@ def read_saved() -> Saved:
     except ValueError:
         # Corrupt or hand-edited into an invalid shape: move it aside so the
         # next save can't overwrite it, and start empty.
-        broken = SAVED_PATH.with_suffix(".json.broken")
+        broken = SAVED_PATH.with_name("saved.json.broken")
         os.replace(SAVED_PATH, broken)
         logging.exception("Unreadable %s, moved to %s", SAVED_PATH.name, broken.name)
         return EMPTY_SAVED
 
 
 def write_saved(saved: Saved) -> None:
-    """
-    Writes atomically: to a temporary file next to the real one, then swaps it
-    in with os.replace. A crash or power cut mid-write leaves either the old
-    file or the new one, never a half-written mix.
-    """
-    fd, tmp = tempfile.mkstemp(dir=SAVED_PATH.parent, prefix=".saved-", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w") as f:
-            json.dump(saved.model_dump(), f, indent=2)
-            f.flush()
-            os.fsync(f.fileno())  # make sure the bytes are on disk before the swap
-        os.replace(tmp, SAVED_PATH)
-    except BaseException:
-        os.unlink(tmp)
-        raise
+    atomic_write_json(SAVED_PATH, saved.model_dump())
 
 
 @app.get("/api/saved")
