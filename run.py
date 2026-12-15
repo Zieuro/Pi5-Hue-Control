@@ -16,4 +16,4 @@ while not server.started:
     time.sleep(0.1)
 
 webview.create_window("Light Panel", "http://127.0.0.1:8000", fullscreen=True)
-webview.start()
+webview.start(private_mode=False)
